@@ -1,0 +1,180 @@
+/* tracker.js — full version with session replay, heatmap, UTM tracking */
+
+(function() {
+  const API_URL = "https://example.com/track";
+  const REPLAY_URL = "https://example.com/replay";
+
+  const UID_KEY = "trk_uid";
+  const SESSION_KEY = "trk_session";
+  const FIRST_UTM_KEY = "trk_first_utm";
+  const LAST_UTM_KEY = "trk_last_utm";
+
+  function uuid() {
+    return crypto.randomUUID ? crypto.randomUUID()
+      : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+          var r = Math.random() * 16 | 0,
+              v = c === "x" ? r : (r & 0x3 | 0x8);
+          return v.toString(16);
+      });
+  }
+
+  function getUID() {
+    let uid = localStorage.getItem(UID_KEY);
+    if (!uid) {
+      uid = uuid();
+      localStorage.setItem(UID_KEY, uid);
+    }
+    return uid;
+  }
+
+  function getSession() {
+    let s = sessionStorage.getItem(SESSION_KEY);
+    if (!s) {
+      s = uuid();
+      sessionStorage.setItem(SESSION_KEY, s);
+    }
+    return s;
+  }
+
+  function getParams() {
+    const p = {};
+    for (const [k, v] of new URLSearchParams(location.search)) p[k] = v;
+    return p;
+  }
+
+  function saveFirstUTM(params) {
+    if (!localStorage.getItem(FIRST_UTM_KEY))
+      localStorage.setItem(FIRST_UTM_KEY, JSON.stringify(params));
+  }
+
+  function saveLastUTM(params) {
+    localStorage.setItem(LAST_UTM_KEY, JSON.stringify(params));
+  }
+
+  function send(eventName, extra = {}) {
+    const payload = {
+      event: eventName,
+      url: location.href,
+      referrer: document.referrer,
+      timestamp: Date.now(),
+      uid: getUID(),
+      session: getSession(),
+      firstUTM: JSON.parse(localStorage.getItem(FIRST_UTM_KEY) || "{}"),
+      lastUTM: JSON.parse(localStorage.getItem(LAST_UTM_KEY) || "{}"),
+      userAgent: navigator.userAgent,
+      screen: { width: innerWidth, height: innerHeight },
+      extra
+    };
+
+    const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
+
+    if (!navigator.sendBeacon(API_URL, blob)) {
+      fetch(API_URL, {
+        method: "POST",
+        body: JSON.stringify(payload),
+        headers: { "Content-Type": "application/json" },
+        keepalive: true
+      });
+    }
+  }
+
+  const utm = getParams();
+  if (Object.keys(utm).length > 0) {
+    saveFirstUTM(utm);
+    saveLastUTM(utm);
+  }
+
+  send("pageview");
+
+  let maxScroll = 0;
+  document.addEventListener("click", e => {
+    send("click", {
+      x: e.clientX,
+      y: e.clientY,
+      tag: e.target.tagName,
+      text: e.target.innerText?.slice(0, 100)
+    });
+  });
+
+  document.addEventListener("scroll", () => {
+    const current = scrollY + innerHeight;
+    maxScroll = Math.max(maxScroll, current);
+  });
+
+  addEventListener("beforeunload", () => {
+    send("scroll_depth", { maxScroll });
+  });
+
+  const replayBuffer = [];
+  const REPLAY_BATCH_SIZE = 30;
+  const REPLAY_INTERVAL = 3000;
+
+  function pushReplay(type, data) {
+    replayBuffer.push({
+      t: Date.now(),
+      type,
+      data
+    });
+  }
+
+  document.addEventListener("click", e => {
+    pushReplay("click", { x: e.clientX, y: e.clientY, tag: e.target.tagName });
+  });
+
+  document.addEventListener("input", e => {
+    if (e.target.name)
+      pushReplay("input", { name: e.target.name, tag: e.target.tagName });
+  });
+
+  document.addEventListener("scroll", () => {
+    pushReplay("scroll", { y: scrollY });
+  });
+
+  addEventListener("resize", () => {
+    pushReplay("resize", { w: innerWidth, h: innerHeight });
+  });
+
+  setInterval(() => {
+    if (replayBuffer.length === 0) return;
+
+    const batch = replayBuffer.splice(0, REPLAY_BATCH_SIZE);
+
+    fetch(REPLAY_URL, {
+      method: "POST",
+      body: JSON.stringify({
+        uid: getUID(),
+        session: getSession(),
+        events: batch
+      }),
+      headers: { "Content-Type": "application/json" },
+      keepalive: true
+    });
+  }, REPLAY_INTERVAL);
+
+  document.addEventListener("submit", e => {
+    const form = e.target;
+
+    const fields = {
+      visitor_id: getUID(),
+      session_id: getSession(),
+      first_utm: localStorage.getItem(FIRST_UTM_KEY) || "",
+      last_utm: localStorage.getItem(LAST_UTM_KEY) || "",
+      page_url: location.href,
+      referrer: document.referrer
+    };
+
+    for (const [name, value] of Object.entries(fields)) {
+      let input = form.querySelector(`input[name="${name}"]`);
+      if (!input) {
+        input = document.createElement("input");
+        input.type = "hidden";
+        input.name = name;
+        form.appendChild(input);
+      }
+      input.value = value;
+    }
+
+    send("form_submit", { formId: form.id || null });
+  });
+
+})();
